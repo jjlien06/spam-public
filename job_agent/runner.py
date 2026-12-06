@@ -11,13 +11,6 @@ from .profile import Profile, normalize
 
 NEXT = {"next", "continue", "save and continue", "update profile"}  # iCIMS saves its profile step with "Update Profile"
 SUBMIT = {"submit", "submit application", "send application", "apply"}
-CONTROL_COUNT = "() => document.querySelectorAll('input,select,textarea,button,[role=option]').length"
-# Form controls proper (header menus excluded): an empty page is not ready to act on.
-FORM_CONTROL_COUNT = "() => document.querySelectorAll('input:not([type=hidden]),select,textarea,button[aria-haspopup=listbox]').length"
-# Loading placeholders: aria-busy regions, spinners, or a leaf whose text is just
-# "Loading". Presence is enough; skeleton screens hide that text visually.
-LOADING = """() => !!document.querySelector('[aria-busy=true],[data-automation-id*="loading" i],[data-automation-id*="spinner" i]') ||
-  [...document.querySelectorAll('div,span,p,li')].some(e => e.childElementCount === 0 && /^loading(\\.\\.\\.|…)?$/i.test(e.textContent.trim()))"""
 from .workday import TRANSIENT_ERROR, open_application
 
 
@@ -57,6 +50,16 @@ def wait_for_forward_control(page, timeout_ms=30000):
         page.wait_for_timeout(250)
 
 
+# One round trip per frame. The three separate evaluates were the hot path of every
+# page settle: each crossed into the browser, and a Workday step can have several frames.
+PAGE_SNAPSHOT = """() => ({
+  controls: document.querySelectorAll('input,select,textarea,button,[role=option]').length,
+  formControls: document.querySelectorAll('input:not([type=hidden]),select,textarea,button[aria-haspopup=listbox]').length,
+  loading: !!document.querySelector('[aria-busy=true],[data-automation-id*="loading" i],[data-automation-id*="spinner" i]') ||
+    [...document.querySelectorAll('div,span,p,li')].some(e => e.childElementCount === 0 && /^loading(\\.\\.\\.|…)?$/i.test(e.textContent.trim()))
+})"""
+
+
 def settle(page, quiet_ms=600, timeout_ms=45000, empty_grace_ms=3000, loading_hold_ms=20000):
     """Wait until no form controls have been added or removed for quiet_ms.
 
@@ -70,13 +73,14 @@ def settle(page, quiet_ms=600, timeout_ms=45000, empty_grace_ms=3000, loading_ho
     while time.monotonic() < deadline:
         frames = live_frames(page)
         try:
-            counts = [frame.evaluate(CONTROL_COUNT) for frame in frames]
-            # A permanent hidden spinner template must not hold the page forever.
-            loading = time.monotonic() - started < loading_hold_ms / 1000 and any(frame.evaluate(LOADING) for frame in frames)
-            empty = not any(frame.evaluate(FORM_CONTROL_COUNT) for frame in frames)
+            snapshots = [frame.evaluate(PAGE_SNAPSHOT) for frame in frames]
         except BrowserError:
             page.wait_for_timeout(250)  # a frame went away mid-read (navigation); look again
             continue
+        counts = [snap["controls"] for snap in snapshots]
+        # A permanent hidden spinner template must not hold the page forever.
+        loading = time.monotonic() - started < loading_hold_ms / 1000 and any(snap["loading"] for snap in snapshots)
+        empty = not any(snap["formControls"] for snap in snapshots)
         if counts != last or loading or (empty and time.monotonic() - started < empty_grace_ms / 1000):
             last, quiet_since = counts, time.monotonic()
         elif time.monotonic() - quiet_since >= quiet_ms / 1000:
@@ -123,6 +127,12 @@ ALERTS = """() => [...document.querySelectorAll('[data-automation-id=inputAlert]
   .map(([, text]) => text.replace(/^error\\s*[:\\-]\\s*/i, ''))"""
 
 
+TRANSCRIPT_LABEL = re.compile(r"\btranscripts?\b", re.I)
+OTHER_DOCUMENT = re.compile(r"cover|letter|transcript|portfolio|writing sample|reference|photo|certificat", re.I)
+RESUME_LABEL = re.compile(r"resume|\bcv\b", re.I)
+GENERIC_UPLOAD = re.compile(r"upload a file", re.I)
+
+
 def required_transcript(page):
     """Recognize a required transcript upload without mistaking optional text.
 
@@ -133,7 +143,7 @@ def required_transcript(page):
         for control in frame.locator('input[type=file]:not(:disabled)').all():
             context = control.evaluate(FILE_CONTEXT)
             names = context["labels"] + [context["heading"]]
-            if context["required"] and any(re.search(r"\btranscripts?\b", name, re.I) for name in names):
+            if context["required"] and any(TRANSCRIPT_LABEL.search(name) for name in names):
                 return True
     return False
 
@@ -192,16 +202,15 @@ def upload_document(control, documents):
     # A box whose own label names another document (Ashby's "Cover Letter" under an
     # "Autofill from resume" heading) never takes the resume.
     own = context.get("own") or ""
-    if normalize(own) not in documents and re.search(r"cover|letter|transcript|portfolio|writing sample|reference|photo|certificat", own, re.IGNORECASE) \
-            and not re.search(r"resume|\bcv\b", own, re.IGNORECASE):
+    if normalize(own) not in documents and OTHER_DOCUMENT.search(own) and not RESUME_LABEL.search(own):
         if context["required"] and context["files"] == 0:
             return 0, f"{own} (no saved document)"
         return 0, None
-    names_resume = any(re.search(r"resume|\bcv\b", text, re.IGNORECASE) for text in candidates)
-    names_other = any(re.search(r"cover|letter|transcript|portfolio|writing sample|reference|photo|certificat", text, re.IGNORECASE) for text in candidates)
+    names_resume = any(RESUME_LABEL.search(text) for text in candidates)
+    names_other = any(OTHER_DOCUMENT.search(text) for text in candidates)
     # A generic "Upload a file" slot takes the resume unless its label or heading
     # names another document (a heading can be just a note about file names).
-    generic_only = any(re.search(r"upload a file", text, re.IGNORECASE) for text in context["labels"])
+    generic_only = any(GENERIC_UPLOAD.search(text) for text in context["labels"])
     # A slot that names the resume takes it even when it also mentions a cover
     # letter ("Resume/Cover Letter"); only an other-document-only slot is refused.
     if document is None and (names_resume or (generic_only and not names_other)):
@@ -328,16 +337,61 @@ class _Paused(Exception):
     pass
 
 
+# One read of every native control. fill_native uses it to skip fields that are
+# already correct, instead of a browser round trip per attribute.
+FIELD_SNAPSHOT = """() => {
+  const labelOf = %s;
+  const requiredOf = %s;
+  const tokenFilled = %s;
+  const shown = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  return [...document.querySelectorAll('input,textarea,select')].map(e => {
+    const type = (e.getAttribute('type') || 'text').toLowerCase();
+    let options = null;
+    if (e.tagName === 'SELECT') options = [...e.options].map(o => ({label: o.textContent, value: o.value, disabled: o.disabled}));
+    return {
+      type, tag: e.tagName, enabled: !e.disabled, visible: shown(e),
+      id: e.id || '', role: e.getAttribute('role') || '',
+      ariaHidden: e.getAttribute('aria-hidden') === 'true',
+      qa: e.getAttribute('data-qa') || '',
+      automation: e.getAttribute('data-automation-id') || '',
+      inRecord: !!e.closest('[data-job-agent-record]'),
+      inMulti: !!e.closest('[data-automation-id=multiSelectContainer]'),
+      label: labelOf(e),
+      required: requiredOf(e),
+      tokenFilled: tokenFilled(e),
+      placeholder: e.getAttribute('placeholder') || '',
+      checked: !!e.checked,
+      value: type === 'checkbox' || type === 'radio' ? e.checked : (e.value || ''),
+      options
+    };
+  });
+}""" % (LABEL, REQUIRED, TOKEN_FILLED)
+
+
 def fill_native(frame, profile, documents, filled, missing, stop):
-    """Fill native inputs/selects/textareas/files in one frame; returns (filled, missing)."""
+    """Fill native inputs/selects/textareas/files in one frame.
+
+    Returns (filled, missing, chose). chose is true when a checkbox or select
+    was written: only those reveal a follow-up question. A text fill does not.
+    """
     # Element handles stay bound to their nodes when conditional fields are inserted.
-    for control in frame.locator("input,textarea,select").element_handles():
+    try:
+        snapshots = frame.evaluate(FIELD_SNAPSHOT)
+    except BrowserError:
+        snapshots = None
+    handles = frame.locator("input,textarea,select").element_handles()
+    if snapshots is not None and len(snapshots) != len(handles):
+        snapshots = None  # the DOM changed between the read and the handles; fall back
+    chose = False
+    for index, control in enumerate(handles):
+        snap = snapshots[index] if snapshots and index < len(snapshots) else None
         if stop():
             raise _Paused()
-        kind = control.get_attribute("type") or "text"
-        if kind in {"hidden", "button", "submit", "reset", "radio"} or not control.is_enabled():
+        kind = (snap["type"] if snap else None) or control.get_attribute("type") or "text"
+        enabled = snap["enabled"] if snap else control.is_enabled()
+        if kind in {"hidden", "button", "submit", "reset", "radio"} or not enabled:
             continue
-        if control.get_attribute("id") == "icims_f_signature":
+        if (snap["id"] if snap else control.get_attribute("id")) == "icims_f_signature":
             continue  # answered with the iCIMS veteran form (icims.fill_veteran_form)
         if kind == "file":
             # Drop-zone inputs are hidden but still accept files.
@@ -349,24 +403,29 @@ def fill_native(frame, profile, documents, filled, missing, stop):
             if gap:
                 missing.append(gap)
             continue
-        if not control.is_visible() and not (kind == "checkbox" and control.evaluate(LABEL_SHOWN)):
+        visible = snap["visible"] if snap else control.is_visible()
+        if not visible and not (kind == "checkbox" and control.evaluate(LABEL_SHOWN)):
             continue
         # Search-and-pick comboboxes (Greenhouse) are answered by fill_comboboxes,
         # and their aria-hidden "required" twin is not a field of its own.
-        if control.get_attribute("data-qa") == "location-input":
+        if (snap["qa"] if snap else control.get_attribute("data-qa")) == "location-input":
             continue  # Lever's location typeahead: fill_lever_location picks it
         # A native <select> stays here even when marked role=combobox (iCIMS); fill_comboboxes only reads inputs.
-        if control.get_attribute("aria-hidden") == "true" or (control.get_attribute("role") == "combobox" and
-                control.evaluate("e => e.tagName !== 'SELECT' && !e.closest('[data-automation-id=multiSelectContainer]')")):
+        role = snap["role"] if snap else (control.get_attribute("role") or "")
+        aria_hidden = snap["ariaHidden"] if snap else control.get_attribute("aria-hidden") == "true"
+        tag = snap["tag"] if snap else control.evaluate("e=>e.tagName")
+        in_multi = snap["inMulti"] if snap else None
+        if aria_hidden or (role == "combobox" and tag != "SELECT" and (in_multi is False or (in_multi is None and not control.evaluate("e => !!e.closest('[data-automation-id=multiSelectContainer]')")))):
             continue
-        if control.get_attribute("role") == "spinbutton" and (control.get_attribute("data-automation-id") or "").startswith("dateSection") \
-                and not control.evaluate("e=>!!e.closest('[data-job-agent-record]')"):
+        automation = snap["automation"] if snap else (control.get_attribute("data-automation-id") or "")
+        in_record = snap["inRecord"] if snap else control.evaluate("e=>!!e.closest('[data-job-agent-record]')")
+        if role == "spinbutton" and automation.startswith("dateSection") and not in_record:
             count, gap = fill_date_group(frame, control, profile)
             filled += count
             if gap:
                 missing.append(gap)
             continue
-        label = control.evaluate(LABEL).rstrip("* ").strip()
+        label = ((snap["label"] if snap else None) or control.evaluate(LABEL)).rstrip("* ").strip()
         if kind == "checkbox" and not isinstance(field_value(profile, label, choice=True), bool):
             group = control.evaluate(CHECKBOX_GROUP)
             if (group["count"] > 1 or group.get("card")) and group["question"]:
@@ -379,13 +438,13 @@ def fill_native(frame, profile, documents, filled, missing, stop):
                 want = option_match([{"label": label, "value": "x"}], answer) == "x"
                 if control.is_checked() != want:
                     toggle(control)
+                    chose = True
                 if control.is_checked() != want:
                     missing.append(group["question"] + " (did not stick)")
                 elif want:
                     filled += 1
                 continue
-        required = control.get_attribute("required") is not None or control.evaluate(REQUIRED)
-        tag = control.evaluate("e=>e.tagName")
+        required = snap["required"] if snap else (control.get_attribute("required") is not None or control.evaluate(REQUIRED))
         value = field_value(profile, label, choice=kind == "checkbox" or tag == "SELECT")
         from .custom_controls import record_value
         record = record_value(control.get_attribute("id"), profile)  # Greenhouse education years
@@ -393,22 +452,25 @@ def fill_native(frame, profile, documents, filled, missing, stop):
             value = record
         # Repeated records have their own scoped answers, not one global answer
         # for every company, school, or date. Still validate their inputs below.
-        if control.evaluate("e=>!!e.closest('[data-job-agent-record]')"):
+        if in_record:
             value = None
         elif value is None and kind in {"text", "date"} and tag == "INPUT":
-            value = signature_date(label, control.get_attribute("placeholder") or "", kind)
+            value = signature_date(label, (snap["placeholder"] if snap else None) or control.get_attribute("placeholder") or "", kind)
         if kind == "password":
             missing.append(label or kind)
             continue
         if tag == "SELECT":
             from .custom_controls import remember_options
-            remember_options(profile, label, control.evaluate(
-                "e => [...e.options].filter(o => !o.disabled).map(o => o.textContent)"))
-        if control.evaluate(TOKEN_FILLED):
+            options = snap["options"] if snap and snap.get("options") is not None else control.evaluate(
+                "e => [...e.options].map(o => ({label: o.textContent, value: o.value, disabled: o.disabled}))")
+            remember_options(profile, label, [o["label"] for o in options if not o.get("disabled")] if options and isinstance(options[0], dict) else options)
+        else:
+            options = None
+        if (snap["tokenFilled"] if snap else control.evaluate(TOKEN_FILLED)):
             continue
         # Workday search-and-pick prompts: typed text is only a query; an option
         # must be chosen. Preferences (a list) are tried in order.
-        if value is not None and control.evaluate("e => !!e.closest('[data-automation-id=multiSelectContainer]')"):
+        if value is not None and (snap["inMulti"] if snap else control.evaluate("e => !!e.closest('[data-automation-id=multiSelectContainer]')")):
             from .repeated_sections import search_any
             if search_any(frame.page, control, value):
                 filled += 1
@@ -421,18 +483,27 @@ def fill_native(frame, profile, documents, filled, missing, stop):
                     if not isinstance(value, bool):
                         missing.append(label + " (boolean answer required)")
                         continue
-                    if control.is_checked() != value:
+                    already = snap["checked"] if snap else control.is_checked()
+                    if already != value:
                         control.set_checked(value)
-                    stuck = control.is_checked() == value
+                        chose = True
+                        stuck = control.is_checked() == value
+                    else:
+                        stuck = True
                 elif tag == "SELECT":
-                    options = control.evaluate("e => [...e.options].map(o => ({label: o.textContent, value: o.value, disabled: o.disabled}))")
+                    if not options:
+                        options = control.evaluate("e => [...e.options].map(o => ({label: o.textContent, value: o.value, disabled: o.disabled}))")
                     chosen = option_match(options, value)
                     if chosen is None:
                         missing.append(label + " (answer not an available option)")
                         continue
-                    if control.input_value() != chosen:
+                    current = snap["value"] if snap else control.input_value()
+                    if str(current) != str(chosen):
                         control.select_option(value=chosen)
-                    stuck = control.input_value() == chosen
+                        chose = True
+                        stuck = control.input_value() == chosen
+                    else:
+                        stuck = True
                 else:
                     # Preferences (a list) serve choice controls; free text takes the
                     # first plain-text preference.
@@ -443,10 +514,12 @@ def fill_native(frame, profile, documents, filled, missing, stop):
                         missing.append(label + " (no text answer saved)")
                         continue
                     stuck = False
+                    current = "" if snap is None else str(snap["value"])
                     for text in texts:
-                        if control.input_value() != str(text):
+                        if current != str(text):
                             control.fill(str(text))
-                        stuck = control.input_value() == str(text)
+                            current = control.input_value()
+                        stuck = current == str(text)
                         if stuck:
                             break
                 # Read back: a site can silently reject or reset what was entered.
@@ -455,7 +528,7 @@ def fill_native(frame, profile, documents, filled, missing, stop):
                     continue
                 filled += 1
             else:
-                populated = control.is_checked() if kind == "checkbox" else bool(control.input_value().strip())
+                populated = (snap["checked"] if kind == "checkbox" else bool(str(snap["value"]).strip())) if snap else (control.is_checked() if kind == "checkbox" else bool(control.input_value().strip()))
                 if required and not populated:
                     missing.append(label or "unlabelled required field")
                 elif populated and kind != "checkbox" and label and control.is_visible() and (
@@ -471,7 +544,7 @@ def fill_native(frame, profile, documents, filled, missing, stop):
     for question in frame.evaluate(EMPTY_REQUIRED_GROUPS):
         if not any(m.startswith(question) for m in missing):
             missing.append(question + " (no saved answer matches its options)")
-    return filled, missing
+    return filled, missing, chose
 
 
 # A checkbox the site hides behind its own styled box still has a visible label.
@@ -515,11 +588,18 @@ def visible_controls(page):
 
 
 def revealed_more(page, before, wait_ms=2500):
-    """True when more form controls become visible within wait_ms."""
-    for _ in range(wait_ms // 250):
+    """True when more form controls become visible within wait_ms.
+
+    Returns as soon as one appears. The full bound stays when nothing appears:
+    a follow-up can arrive late with no request (QTX reveals the degree program
+    1.5s after "enrolled: Yes", from a timer, not a fetch).
+    """
+    if visible_controls(page) > before:
+        return True
+    for _ in range(max(wait_ms // 100, 0)):
+        page.wait_for_timeout(100)
         if visible_controls(page) > before:
             return True
-        page.wait_for_timeout(250)
     return False
 
 
@@ -745,17 +825,22 @@ def prepare(page, profile_data, max_steps=12, decider=None, should_stop=None, on
             missing = list(repeated_missing)
             filled = 0
             stale = False
+            chose = False
             try:
                 for frame in live_frames(page):
                     from .icims import fill_veteran_form
                     count, gaps = fill_veteran_form(frame, profile)  # iCIMS VEVRAA form: unlabeled radios
                     filled += count
+                    chose = chose or bool(count)
                     missing += gaps
                     # Radio groups and listbox buttons first; they are invisible to the native pass.
                     count, gaps = fill_custom_controls(frame, profile, stop, emit)
                     filled += count
+                    chose = chose or bool(count)
                     missing += gaps
-                    filled, missing = fill_native(frame, profile, documents, filled, missing, stop)
+                    native_filled, missing, native_chose = fill_native(frame, profile, documents, filled, missing, stop)
+                    filled += native_filled
+                    chose = chose or native_chose
             except BrowserError as exc:
                 if "not attached" not in str(exc).lower():
                     return cannot_fill(exc)
@@ -763,9 +848,10 @@ def prepare(page, profile_data, max_steps=12, decider=None, should_stop=None, on
                 stale = True
             except _Paused:
                 return result("paused")
-            # An answer can reveal a follow-up question after a server round
-            # trip (QTX: enrolled -> degree program); fill again if one appears.
-            if not stale and not (filled and revealed_more(page, before)):
+            # A choice can reveal a follow-up after a server round trip (QTX:
+            # enrolled -> degree program). A text fill does not, so it does not
+            # pay that wait.
+            if not stale and not (chose and revealed_more(page, before)):
                 break
             settle(page)
         else:

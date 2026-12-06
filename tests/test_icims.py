@@ -71,7 +71,7 @@ def test_a_native_select_marked_role_combobox_is_still_answered_and_checked(page
       <label for="Q58">Did you hear at an event?*</label>
       <select id="Q58" role="combobox" aria-required="true"><option value="">— Make a Selection —</option><option value="9">No</option></select>""")
     profile = Profile({"answers": {"Are you pursuing post-graduate education?": "No"}})
-    filled, missing = fill_native(page.main_frame, profile, {}, 0, [], lambda: False)
+    filled, missing, _chose = fill_native(page.main_frame, profile, {}, 0, [], lambda: False)
     assert page.input_value("#Q57") == "3" and filled == 1
     assert missing == ["Did you hear at an event?*"] or missing == ["Did you hear at an event?"]
 

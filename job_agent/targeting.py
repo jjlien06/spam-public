@@ -23,6 +23,34 @@ def foreign(place):
     return bool(FOREIGN.search(place)) and not (state and state.group(1) in US_STATES)
 
 
+def _pref_patterns(prefs, key):
+    patterns = tuple(prefs.get(key) or [])
+    cache_key = (id(prefs), key, patterns)
+    cached = _PREF_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    compiled = []
+    for pattern in patterns:
+        try:
+            compiled.append(re.compile(pattern, re.IGNORECASE))
+        except re.error:
+            compiled.append(pattern)  # re.search raises the same error the old call did
+    if len(_PREF_CACHE) > 64:
+        _PREF_CACHE.clear()
+    _PREF_CACHE[cache_key] = compiled
+    return compiled
+
+
+_PREF_CACHE = {}
+
+
+def _any_pattern(patterns, role):
+    for pattern in patterns:
+        if (pattern.search(role) if hasattr(pattern, "search") else re.search(pattern, role, re.IGNORECASE)):
+            return True
+    return False
+
+
 def reason_skipped(job, prefs):
     """Why this job should not be applied to, or None when it is a target."""
     if not job.get("listed", 1):
@@ -42,17 +70,17 @@ def reason_skipped(job, prefs):
         return "no US location"
     # Degree level always rules a posting out; a field word ("marketing", "tax")
     # only when the title has no CS/data word ("Tax Technology AI Intern" stays).
-    if any(re.search(pattern, role, re.IGNORECASE) for pattern in prefs.get("skip_title_patterns", [])):
+    if _any_pattern(_pref_patterns(prefs, "skip_title_patterns"), role):
         return "degree level not yours"
-    if any(re.search(pattern, role, re.IGNORECASE) for pattern in prefs.get("skip_field_patterns", [])) and \
-            not any(re.search(pattern, role, re.IGNORECASE) for pattern in prefs.get("keep_title_patterns", [])):
+    if _any_pattern(_pref_patterns(prefs, "skip_field_patterns"), role) and \
+            not _any_pattern(_pref_patterns(prefs, "keep_title_patterns"), role):
         return "role outside your field"
     # Optional whitelist: only titles that name the user's kind of work (e.g. CS),
     # and never ones that name a kind they ruled out ("Software Product Manager").
-    if any(re.search(pattern, role, re.IGNORECASE) for pattern in prefs.get("reject_title_patterns", [])):
+    if _any_pattern(_pref_patterns(prefs, "reject_title_patterns"), role):
         return "not a role type you want"
     required = prefs.get("require_title_patterns")
-    if required and not any(re.search(pattern, role, re.IGNORECASE) for pattern in required):
+    if required and not _any_pattern(_pref_patterns(prefs, "require_title_patterns"), role):
         return "not a role type you want"
     return None
 

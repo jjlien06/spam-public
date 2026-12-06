@@ -38,7 +38,55 @@ def rules(profile_data):
     return [r for r in profile_data.get("library_rules") or [] if r.get("match") and r.get("fact")] + shared_rules()
 
 
-def _matches(rule, key):
+def _compiled(rule):
+    """Match and unless patterns compiled once. A bad pattern never matches, same as _matches today."""
+    try:
+        match = re.compile(rule["match"], re.I)
+        unless = tuple(re.compile(u, re.I) for u in rule.get("unless", []))
+    except re.error:
+        return None
+    return match, unless
+
+
+def _rule_key(rule):
+    return (rule.get("match"), rule.get("fact"), tuple(rule.get("unless") or ()), rule.get("kind"), rule.get("guard"),
+            json.dumps(rule.get("choose"), sort_keys=True, default=str))
+
+
+def compiled_rules(profile_data):
+    """Private rules first, then shared. The list key includes each private rule, so an in-place edit is seen."""
+    private = tuple(_rule_key(rule) for rule in profile_data.get("library_rules") or [] if rule.get("match") and rule.get("fact"))
+    folder = Path(ROOT)
+    shared_stamp = tuple((p.name, p.stat().st_mtime_ns) for p in sorted(folder.glob("*.json"))) if folder.exists() else ()
+    stamp = (private, shared_stamp)
+    cached_list = _LISTS.get(stamp)
+    if cached_list is not None:
+        return cached_list
+    compiled = []
+    for rule in rules(profile_data):
+        key = _rule_key(rule)
+        cached = _COMPILED.get(key)
+        if cached is None and key not in _COMPILED:
+            cached = _compiled(rule)
+            _COMPILED[key] = cached
+        if cached:
+            compiled.append((rule, cached[0], cached[1]))
+    if len(_LISTS) > 32:
+        _LISTS.clear()
+    _LISTS[stamp] = compiled
+    return compiled
+
+
+_LISTS = {}
+
+
+_COMPILED = {}
+
+
+def _matches(rule, key, compiled=None):
+    if compiled:
+        match, unless = compiled
+        return match.search(key) and not any(pattern.search(key) for pattern in unless)
     try:
         return re.search(rule["match"], key, re.I) and not any(re.search(u, key, re.I) for u in rule.get("unless", []))
     except re.error:
@@ -64,8 +112,8 @@ def resolve(profile_data, label, choice):
     if not known:
         return None
     key = normalize(label)
-    for rule in rules(profile_data):
-        if rule["fact"] not in facts.CORE or not _matches(rule, key):
+    for rule, match, unless in compiled_rules(profile_data):
+        if rule["fact"] not in facts.CORE or not _matches(rule, key, (match, unless)):
             continue
         if rule["fact"] not in known:
             return None  # the question is recognized but the user has not confirmed that fact: stop and ask

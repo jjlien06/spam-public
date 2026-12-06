@@ -177,31 +177,55 @@ def option_match(options, value):
     return None
 
 
+RADIO_SNAPSHOT = """() => {
+  const groupOf = %s;
+  const labelOf = %s;
+  const requiredOf = %s;
+  const shown = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  return [...document.querySelectorAll('input[type=radio]')].map(e => ({
+    name: e.name || '', enabled: !e.disabled, visible: shown(e), checked: e.checked,
+    question: groupOf(e), label: labelOf(e), required: requiredOf(e),
+    inRecord: !!e.closest('[data-job-agent-record]')
+  }));
+}""" % (GROUP_LABEL, LABEL, REQUIRED)
+
+
 def fill_radio_groups(frame, profile, should_stop, on_event):
     filled, missing = 0, []
     groups = {}
-    for radio in frame.locator("input[type=radio]").element_handles():
-        if not radio.is_visible() or not radio.is_enabled():
+    handles = frame.locator("input[type=radio]").element_handles()
+    try:
+        snaps = frame.evaluate(RADIO_SNAPSHOT)
+    except Exception:
+        snaps = None
+    if snaps is not None and len(snaps) != len(handles):
+        snaps = None
+    for index, radio in enumerate(handles):
+        snap = snaps[index] if snaps else None
+        visible = snap["visible"] if snap else radio.is_visible()
+        enabled = snap["enabled"] if snap else radio.is_enabled()
+        if not visible or not enabled:
             continue
-        groups.setdefault((radio.get_attribute("name"), radio.evaluate(GROUP_LABEL)), []).append(radio)
+        question = snap["question"] if snap else radio.evaluate(GROUP_LABEL)
+        groups.setdefault((snap["name"] if snap else radio.get_attribute("name"), question), []).append((radio, snap))
     for (name, question), radios in groups.items():
         if should_stop():
             break
         if name in ("icims_f_Veteran", "icims_f_Disability"):
             continue  # unlabeled radios: icims.fill_veteran_form answers them by value
-        checked = [index for index, radio in enumerate(radios) if radio.is_checked()]
-        options = [{"label": radio.evaluate(LABEL), "value": str(index)} for index, radio in enumerate(radios)]
+        checked = [index for index, (radio, snap) in enumerate(radios) if (snap["checked"] if snap else radio.is_checked())]
+        options = [{"label": (snap["label"] if snap else radio.evaluate(LABEL)), "value": str(index)} for index, (radio, snap) in enumerate(radios)]
         remember_options(profile, question, [option["label"] for option in options])
         value = profile.lookup(question, choice=True) if question else None
         if value is None:
-            if not checked and any(radio.evaluate(REQUIRED) for radio in radios):
+            if not checked and any((snap["required"] if snap else radio.evaluate(REQUIRED)) for radio, snap in radios):
                 missing.append(question or name or "Unlabelled radio group")
-            elif checked and question.rstrip().endswith("?") and not radios[0].evaluate("e=>!!e.closest('[data-job-agent-record]')"):
+            elif checked and question.rstrip().endswith("?") and not (radios[0][1]["inRecord"] if radios[0][1] else radios[0][0].evaluate("e=>!!e.closest('[data-job-agent-record]')")):
                 missing.append(question + " (filled in by the site; no saved answer)")  # never keep a choice nobody approved
             continue
         if value == []:
             # An empty saved answer (a per-posting variant) means "leave this optional group blank".
-            if not checked and any(radio.evaluate(REQUIRED) for radio in radios):
+            if not checked and any((snap["required"] if snap else radio.evaluate(REQUIRED)) for radio, snap in radios):
                 missing.append(question or name or "Unlabelled radio group")
             continue
         chosen = option_match(options, value)
@@ -213,11 +237,11 @@ def fill_radio_groups(frame, profile, should_stop, on_event):
             continue
         # A saved answer corrects a different earlier choice (a stale draft answer).
         try:
-            radios[int(chosen)].check(timeout=5000)
+            radios[int(chosen)][0].check(timeout=5000)
         except BrowserTimeout:
             from .repeated_sections import close_prompts
             close_prompts(frame.page)
-            radios[int(chosen)].check(timeout=5000)
+            radios[int(chosen)][0].check(timeout=5000)
         filled += 1
         on_event("Answered: " + question)
     return filled, missing
@@ -245,39 +269,71 @@ def record_options(frame, button, label, profile):
         frame.page.keyboard.press("Escape")
 
 
+LISTBOX_SNAPSHOT = """() => {
+  const labelOf = %s;
+  const requiredOf = %s;
+  const shown = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const questionOf = e => {
+    const field = e.closest('[data-automation-id^=formField]');
+    const label = field && field.querySelector('label, legend');
+    return label ? label.innerText.replace(/\\*\\s*$/, '').trim() : '';
+  };
+  return [...document.querySelectorAll('button[aria-haspopup=listbox]')].map(e => ({
+    visible: shown(e), enabled: !e.disabled, label: labelOf(e),
+    text: (e.innerText || '').replace(/\\s+/g, ' ').trim(), question: questionOf(e),
+    required: requiredOf(e), inRecord: !!e.closest('[data-job-agent-record]'),
+    wouldSubmit: !!(e.form && e.type !== 'button')
+  }));
+}""" % (FIELD_LABEL, REQUIRED)
+
+
 def fill_listbox_buttons(frame, profile, should_stop, on_event):
     filled, missing = 0, []
-    for button in frame.locator("button[aria-haspopup=listbox]").element_handles():
+    buttons = frame.locator("button[aria-haspopup=listbox]").element_handles()
+    try:
+        snaps = frame.evaluate(LISTBOX_SNAPSHOT)
+    except Exception:
+        snaps = None
+    if snaps is not None and len(snaps) != len(buttons):
+        snaps = None
+    for index, button in enumerate(buttons):
+        snap = snaps[index] if snaps else None
         if should_stop():
             break
-        if not button.is_visible() or not button.is_enabled():
+        visible = snap["visible"] if snap else button.is_visible()
+        enabled = snap["enabled"] if snap else button.is_enabled()
+        if not visible or not enabled:
             continue
-        label = button.evaluate(FIELD_LABEL)
+        label = snap["label"] if snap else button.evaluate(FIELD_LABEL)
         if not label:
             continue  # e.g. header menus; not a form field
-        current = normalize(button.inner_text())
+        current = normalize(snap["text"] if snap else button.inner_text())
         if normalize(label) == current and current not in PLACEHOLDERS:
             # The "label" is the chosen answer (a saved draft). Read the real question so a wrong
             # answer left in a draft (J&J: "No internship experience") is corrected, not kept.
-            question = button.evaluate("""e => { const f = e.closest('[data-automation-id^=formField]');
+            question = snap["question"] if snap else button.evaluate("""e => { const f = e.closest('[data-automation-id^=formField]');
               const l = f && f.querySelector('label, legend'); return l ? l.innerText.replace(/\\*\\s*$/, '').trim() : ''; }""")
             if not question or normalize(question) == current:
                 continue
             label = question
         value = field_value(profile, label, choice=True)
-        if button.evaluate("e=>!!e.closest('[data-job-agent-record]')"):
+        in_record = snap["inRecord"] if snap else button.evaluate("e=>!!e.closest('[data-job-agent-record]')")
+        if in_record:
             value = None
         if value is None:
-            if current in PLACEHOLDERS and button.evaluate(REQUIRED):
+            required = snap["required"] if snap else button.evaluate(REQUIRED)
+            if current in PLACEHOLDERS and required:
                 missing.append(label)
                 record_options(frame, button, label, profile)
-            elif current not in PLACEHOLDERS and label.rstrip().endswith("?") and not button.evaluate("e=>!!e.closest('[data-job-agent-record]')"):
+            elif current not in PLACEHOLDERS and label.rstrip().endswith("?") and not in_record:
                 missing.append(label + " (filled in by the site; no saved answer)")  # a draft or the site chose it (HPE citizenship YES)
             continue
-        if current not in PLACEHOLDERS and option_match([{"label": button.inner_text(), "value": "x"}], value) == "x":
+        shown = snap["text"] if snap else button.inner_text()
+        if current not in PLACEHOLDERS and option_match([{"label": shown, "value": "x"}], value) == "x":
             continue
         # A trigger without type=button inside a <form> is an implicit submit button.
-        if button.evaluate("e => !!e.form && e.type !== 'button'"):
+        would_submit = snap["wouldSubmit"] if snap else button.evaluate("e => !!e.form && e.type !== 'button'")
+        if would_submit:
             missing.append(label + " (dropdown trigger would submit the form)")
             continue
         popup = frame.locator("[role=listbox]:not([data-automation-id=selectedItemList]):visible")
@@ -412,19 +468,25 @@ def _pick_combobox(frame, box, preference):
     if search:
         box.fill("")
         box.type(search, delay=30)  # async searches (school, location) only react to key presses
-    frame.page.wait_for_timeout(700)
-    items, options = _combobox_options(frame, box)
-    for _ in range(12 if search else 6):
+    # The old path always waited 700ms, then up to 12 or 6 more 400ms polls.
+    # Poll from the first instant so a list that is already open costs one read.
+    items, options = [], []
+    for _ in range(55 if search else 31):
+        items, options = _combobox_options(frame, box)
         if [o for o in options if not o["disabled"]]:
             break
-        frame.page.wait_for_timeout(400)  # results (and some plain lists, QV Trading's Degree) arrive late
+        frame.page.wait_for_timeout(100)  # results (and some plain lists, QV Trading's Degree) arrive late
         items, options = _combobox_options(frame, box)
     chosen = option_match(options, preference) if options else None
     if chosen is None and options and not search and not isinstance(preference, (dict, bool)) and len(options) >= 25:
         # Long lists (countries) are filtered by typing, then matched exactly.
+        before = len(options)
         box.fill(str(preference)[:40])
-        frame.page.wait_for_timeout(900)
-        items, options = _combobox_options(frame, box)
+        for _ in range(9):
+            frame.page.wait_for_timeout(100)
+            items, options = _combobox_options(frame, box)
+            if options and len(options) != before:
+                break
         chosen = option_match(options, preference) if options else None
     if chosen is None:
         if search or len(options) >= 25:

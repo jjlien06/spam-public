@@ -49,6 +49,18 @@ def choice(search, pattern):
     return {"search": search, "matches": rf"^(?:{pattern})(?: \([^)]*\))?$"}
 
 
+def _word_pattern(word):
+    cached = _WORD_PATTERNS.get(word)
+    if cached is None:
+        source = rf"(?<![\w+#]){word}(?![\w+#])" if word[0].isalpha() and word[-1].isalpha() else word
+        cached = re.compile(source)
+        _WORD_PATTERNS[word] = cached
+    return cached
+
+
+_WORD_PATTERNS = {}
+
+
 def ranked(skills, posting="", limit=20):
     """Skill choices for an add-all prompt: this person's skills, those the posting mentions first."""
     text = (posting or "").lower()
@@ -58,7 +70,7 @@ def ranked(skills, posting="", limit=20):
         return name, words, pattern
 
     def mentioned(words):
-        return any(re.search(rf"(?<![\w+#]){w}(?![\w+#])" if w[0].isalpha() and w[-1].isalpha() else w, text) for w in words)
+        return any(_word_pattern(word).search(text) for word in words)
 
     entries = [entry(s) for s in dict.fromkeys(s.strip() for s in skills if isinstance(s, str) and s.strip())]
     hits = [e for e in entries if mentioned(e[1])]
