@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Northwind Labs · Software Engineering Intern</title>
+  <style>
+    :root { color-scheme: light; }
+    body { margin: 0; font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f4f1ea; color: #1c1915; }
+    header { background: #1f3d32; color: #f7f3ea; padding: 22px 32px; }
+    header p { margin: 4px 0 0; opacity: .8; }
+    main { max-width: 680px; margin: 28px auto; background: #fff; border: 1px solid #e4dccb; border-radius: 12px; padding: 28px 32px; }
+    label { display: block; font-size: 13px; font-weight: 650; margin: 16px 0 6px; }
+    input, select { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #d8d0c2; border-radius: 8px; font: inherit; }
+    button { margin-top: 22px; background: #1f3d32; color: #fff; border: 0; border-radius: 8px; padding: 12px 18px; font: 650 15px inherit; }
+    .note { color: #6d655b; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>Northwind Labs</strong>
+    <p>Software Engineering Intern · Summer · local fixture, not a real employer</p>
+  </header>
+  <main>
+    <h1>Application</h1>
+    <p class="note">This page is a file on your machine. Filling it does not transmit anything.</p>
+    <form id="application" action="review.html" method="get">
+      <label for="first">Legal first name</label>
+      <input id="first" name="first" autocomplete="given-name" required>
+      <label for="last">Legal last name</label>
+      <input id="last" name="last" autocomplete="family-name" required>
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" autocomplete="email" required>
+      <label for="school">School</label>
+      <input id="school" name="school" required>
+      <label for="grad">Expected graduation</label>
+      <input id="grad" name="grad" placeholder="YYYY-MM" required>
+      <label for="work_auth">Are you authorized to work in the United States?</label>
+      <select id="work_auth" name="work_auth" required>
+        <option value="">Select</option>
+        <option>Yes</option>
+        <option>No</option>
+      </select>
+      <button type="submit">Review application</button>
+    </form>
+  </main>
+</body>
+</html>

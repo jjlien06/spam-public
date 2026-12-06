@@ -168,6 +168,10 @@ def main():
     setup_cmd = commands.add_parser("setup", help="First-time setup: create me/ and open the Setup page (or let your AI agent do it)")
     setup_cmd.add_argument("--port", type=int, default=8771)
     setup_cmd.add_argument("--no-page", action="store_true", help="Only create me/ and print what is still needed")
+    demo_cmd = commands.add_parser("demo", help="Offline fixture walkthrough; does not contact an employer or submit")
+    demo_cmd.add_argument("--open", action="store_true", help="Open the local fixture in the default browser")
+    demo_cmd.add_argument("--fill", action="store_true", help="Fill the fixture in headless Chromium and print the review")
+    demo_cmd.add_argument("--profile", type=Path, default=None)
     facts_cmd = commands.add_parser("facts", help="Core facts: status, draft from a resume, or confirm values")
     facts_sub = facts_cmd.add_subparsers(dest="facts_command", required=True)
     facts_sub.add_parser("status", help="Every core fact, its value, and whether the user confirmed it")
@@ -223,6 +227,13 @@ def main():
         if not args.no_page:
             from .setup_ui import serve
             serve(args.port)
+        return
+    if args.command == "demo":
+        from . import demo_walk
+        demo_args = ["--fill"] if args.fill else ["--open"]
+        if args.profile is not None:
+            demo_args += ["--profile", str(args.profile)]
+        demo_walk.main(demo_args)
         return
     if args.command != "setup" and not profile_file.exists():
         print(f"No profile found at {profile_file}.\nRun: job-agent setup   (or ask your AI agent: \"set me up\")")
